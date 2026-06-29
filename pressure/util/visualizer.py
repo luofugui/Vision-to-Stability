@@ -13,7 +13,7 @@ import cv2
 import shutil
 
 from pressure.data.data_support import PressureMapProcessor, ContactMapConfig, mirror_contact_regions
-from pressure.util.video import *
+# from pressure.util.video import *
 
 ### Utility functions for visualization ###
 def get_bgr_colors_from_colormap(num_colors, colormap_name='hsv'):
@@ -715,7 +715,7 @@ class VisualizationManager:
             binary_contact=cfg.data.binary_contact
         )
         self.processor = PressureMapProcessor(pressure_config)
-        self.video_creator = VideoCreator(self.cfg.viz.fps)
+        # self.video_creator = VideoCreator(self.cfg.viz.fps)
         self.visualizers = {
             'pressure': PressureVisualizer(save_dir, cfg, self, processor=self.processor),
             'contact': ContactVisualizer(save_dir, cfg, self, processor=self.processor),

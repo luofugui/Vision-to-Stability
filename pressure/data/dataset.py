@@ -8,8 +8,8 @@ from torch.utils.data import Dataset
 
 from pressure.util import *
 from pressure.util.util import extract_idx
-from pressure.data.data_support import ContactMapConfig, PressureMapProcessor 
-    
+from pressure.data.data_support import ContactMapConfig, PressureMapProcessor
+
 
 class PSUTMM100_Temporal_LOSO_Chunked(Dataset):
     """
@@ -95,7 +95,41 @@ class PSUTMM100_Temporal_LOSO_Chunked(Dataset):
                 binary_contact=cfg.data.binary_contact
             )
             self.processor = PressureMapProcessor(contact_config)
-            
+        # -------------------- [Tensor Shared Memory Loading] --------------------
+        print(f"\n🚀 Loading all {len(self.chunk_files)} chunks into underlying shared memory, completely eliminating memory copying...")
+        self.all_chunks = []
+        for chunk_idx in range(len(self.chunk_files)):
+            with open(self.chunk_files[chunk_idx], 'rb') as f:
+                chunk = pickle.load(f)
+            if self.normalization:
+                chunk = self.normalize(chunk)
+
+            # First use NumPy to quickly stack into a large matrix, then convert to Tensor.
+            joints_np = np.stack([s['joint'] for s in chunk])
+            pressures_np = np.stack([s['pressure'] for s in chunk])
+
+            joints = torch.from_numpy(joints_np).float().share_memory_()
+            pressures = torch.from_numpy(pressures_np).float().share_memory_()
+
+            if 'com' in chunk[0]:
+                coms_np = np.stack([s['com'] for s in chunk])
+                coms = torch.from_numpy(coms_np).float().share_memory_()
+            else:
+                coms = None
+
+            self.all_chunks.append({
+                'joints': joints,
+                'pressures': pressures,
+                'coms': coms,
+                'length': len(chunk)
+            })
+
+            # Print progress for your reference (optional)
+            if (chunk_idx + 1) % 10 == 0:
+                print(f"   Loaded {chunk_idx + 1}/{len(self.chunk_files)} Chunks...")
+
+        print("✅ Shared memory loading complete! No more memory copying in multiprocessing!\n")
+
     def _prepare_shuffling(self):
         """Implements hierarchical shuffling: shuffle chunks, then samples inside each chunk."""
         # Compute per-chunk sizes
@@ -142,56 +176,62 @@ class PSUTMM100_Temporal_LOSO_Chunked(Dataset):
         if self.normalization:
             chunk = self.normalize(chunk)
 
-        self.chunk_cache[chunk_idx] = chunk
+        # [Core speedup]: Flatten the list of dicts into a large NumPy matrix at once
+        joints = np.array([s['joint'] for s in chunk], dtype=np.float32)
+        pressures = np.array([s['pressure'] for s in chunk], dtype=np.float32)
+        coms = np.array([s['com'] for s in chunk], dtype=np.float32) if 'com' in chunk[0] else None
+
+        # Store the whole matrix in the cache instead of fragments
+        opt_chunk = {
+            'joints': joints,
+            'pressures': pressures,
+            'coms': coms,
+            'length': len(chunk)
+        }
+
+        self.chunk_cache[chunk_idx] = opt_chunk
         if len(self.chunk_cache) > self.max_cached_chunks:
             self.chunk_cache.popitem(last=False)
             self.evictions += 1
-        return chunk
+        return opt_chunk
 
     # ------------------------------------------------------------------
     # Data access
     # ------------------------------------------------------------------
     def __getitem__(self, idx):
         half_seq = (self.sequence_length - 1) // 2
-        # Get chunk and local index based on shuffled mapping
         if self.shuffle:
             chunk_idx, global_offset = self.sample_map[idx]
         else:
             chunk_idx = idx // self.chunk_size
             global_offset = idx
 
-        chunk = self.load_chunk(chunk_idx)
+        chunk = self.all_chunks[chunk_idx]
         idx_in_chunk = global_offset - self.chunk_offsets[chunk_idx]
 
-        # Build temporal sequence centered at idx_in_chunk
-        frames, press, coms = [], [], []
-        for offset in range(-half_seq, half_seq + 1):
-            local_idx = np.clip(idx_in_chunk + offset, 0, len(chunk) - 1)
-            sample = chunk[local_idx]
+        # Calculate slice indices
+        local_indices = np.clip(
+            np.arange(idx_in_chunk - half_seq, idx_in_chunk + half_seq + 1),
+            0,
+            chunk['length'] - 1
+        )
 
-            joint, pressure, com = sample['joint'], sample['pressure'], sample['com']
-            if self.transform:
-                joint = self.transform(joint)
-                pressure = self.transform(pressure)
-                if com.ndim == 1:
-                    com = np.expand_dims(com, axis=0)
-                com = self.transform(com).squeeze(0)
-                if pressure.dim() == 3:
-                    pressure = pressure.permute(1, 2, 0)
+        # [Core change]: Directly take Tensor, use .clone() instead of .copy() to break memory view
+        joints = chunk['joints'][local_indices].clone()
+        pressures = chunk['pressures'][local_indices].clone()
 
-            if self.active_only:
-                pressure = pressure.reshape(-1)[self.active_indices]
+        if chunk['coms'] is not None:
+            coms = chunk['coms'][local_indices].clone()
+        else:
+            coms = torch.zeros((self.sequence_length, 1), dtype=torch.float32)
 
-            frames.append(joint)
-            press.append(pressure)
-            coms.append(com)
+        if self.active_only:
+            pressures = pressures.reshape(self.sequence_length, -1)[:, self.active_indices].clone()
 
-        # Stack sequence tensors
-        joints = torch.stack(frames)
-        press = torch.stack(press)
-        coms = torch.stack(coms)
-        mid = len(frames) // 2
-        return self.create_return(joints, press[mid], coms[mid].squeeze(0), joints[mid].squeeze(0))
+        # All are already Tensors, just take mid and return!
+        mid = self.sequence_length // 2
+        return self.create_return(joints, pressures[mid], coms[mid].squeeze(0), joints[mid].squeeze(0))
+
 
     def create_return(self, joints, pressure, com, middle_frame_joints):
         result = {'joint': joints, 'middle_frame_joints': middle_frame_joints}
@@ -213,7 +253,7 @@ class PSUTMM100_Temporal_LOSO_Chunked(Dataset):
             'hit_rate': self.cache_hits / total if total > 0 else 0.0,
             'cache_size': len(self.chunk_cache)
         }
-     
+
     def normalize(self, data):
         joint_data = np.array([sample[0] for sample in data])
         pressure_data = np.array([sample[1] for sample in data])
@@ -231,5 +271,4 @@ class PSUTMM100_Temporal_LOSO_Chunked(Dataset):
             pressure_data = np.nan_to_num(pressure_data)
 
         normalized_chunk = list(zip(joint_data, pressure_data))
-        return normalized_chunk 
-     
+        return normalized_chunk
